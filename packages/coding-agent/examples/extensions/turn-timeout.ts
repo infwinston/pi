@@ -52,6 +52,9 @@ export default function turnTimeout(pi: ExtensionAPI) {
 				label: "Time remaining",
 				description: "Check seconds left in this turn. The next reply gets a fresh limit.",
 				promptSnippet: "Check the current turn's remaining time",
+				promptGuidelines: [
+					"Call time_remaining when a timing check would help you plan the next step. Do not poll it. The result is a snapshot of the turn that called it, not the next turn's budget.",
+				],
 				parameters: Type.Object({}, { additionalProperties: false }),
 				async execute() {
 					if (!turn) throw new Error("No timed turn is active.");
@@ -139,7 +142,10 @@ export default function turnTimeout(pi: ExtensionAPI) {
 	pi.on("context_with_system", ({ messages }) => {
 		const head = messages[0];
 		if (!turn || head?.role !== "system") return;
-		const guidance = `Each turn has a ${format(turn.limitMs)} limit shared by your reply and all its tool calls. Pi requests cancellation at zero. Each new reply gets a fresh limit.`;
+		const guidance = [
+			`Each turn has a ${format(turn.limitMs)} limit shared by your reply and all its tool calls. Pi requests cancellation at zero. Each new reply gets a fresh limit.`,
+			"Plan your work within this limit. Before starting an operation, check whether it is likely to finish in time. If not, split it into smaller steps across turns or defer it.",
+		].join("\n");
 		head.sections = { ...head.sections, turn_timeout: `<turn_timeout>\n${guidance}\n</turn_timeout>` };
 	});
 

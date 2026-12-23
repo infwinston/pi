@@ -55,6 +55,7 @@ describe("turn-timeout extension", () => {
 		await h.session.prompt("go");
 		expect(count).toBe(0);
 		expect(prompt).not.toContain("turn_timeout");
+		expect(prompt).not.toContain("time_remaining");
 	});
 
 	it("shares time across a reply and its tools and refreshes it after a pause between turns", async () => {
@@ -81,7 +82,12 @@ describe("turn-timeout extension", () => {
 		await h.session.prompt("go");
 		expect(prompt).toContain("Each turn has a 90s limit shared by your reply and all its tool calls.");
 		expect(prompt).toContain("Pi requests cancellation at zero.");
-		expect(prompt).toContain("time_remaining");
+		expect(prompt).toContain("Plan your work within this limit.");
+		expect(prompt).toContain("Before starting an operation, check whether it is likely to finish in time.");
+		expect(prompt).toContain("split it into smaller steps across turns or defer it");
+		expect(prompt).toContain("Call time_remaining when a timing check would help you plan the next step.");
+		expect(prompt).toContain("Do not poll it.");
+		expect(prompt).toContain("a snapshot of the turn that called it, not the next turn's budget");
 		expect(h.session.messages.filter((m) => m.role === "toolResult").map(getMessageText)).toEqual([
 			"65 of 90 seconds left when checked in turn 1.",
 			"35 of 90 seconds left when checked in turn 1.",
@@ -112,6 +118,7 @@ describe("turn-timeout extension", () => {
 		]);
 		await h.session.prompt("go");
 		expect(prompt).toContain("50ms limit");
+		expect(prompt).toContain("split it into smaller steps across turns or defer it");
 		expect(prompt).not.toContain("time_remaining");
 		expect(h.notices).toEqual(["Turn timed out after 50ms."]);
 		expect(h.eventsOfType("agent_settled")).toEqual([{ type: "agent_settled", aborted: true }]);
@@ -203,6 +210,8 @@ describe("turn-timeout extension", () => {
 		expect(tools[1]).not.toContain("time_remaining");
 		expect(prompts[0]).toContain("100ms limit");
 		expect(prompts[1]).not.toContain("turn_timeout");
+		expect(prompts[0]).toContain("Call time_remaining");
+		expect(prompts[1]).not.toContain("Call time_remaining");
 		expect(h.eventsOfType("turn_end")[0].toolResults[0].details).toMatchObject({
 			remainingSeconds: 0.05,
 			limitSeconds: 0.1,
@@ -276,8 +285,16 @@ describe("turn-timeout extension", () => {
 		const h = await setup(500, { settings: { defaultTools: ["-bash"] } });
 		expect(h.session.getActiveToolNames()).toContain("time_remaining");
 		h.session.setActiveToolsByName(["read"]);
-		h.setResponses([fauxAssistantMessage("done")]);
+		let prompt = "";
+		h.setResponses([
+			(context) => {
+				prompt = getCurrentSystemPrompt(context.messages);
+				return fauxAssistantMessage("done");
+			},
+		]);
 		await h.session.prompt("go");
+		expect(prompt).toContain("Plan your work within this limit.");
+		expect(prompt).not.toContain("time_remaining");
 		expect(h.session.getActiveToolNames()).toEqual(["read"]);
 		await h.session.prompt("/turn-timeout");
 		expect(h.notices).toEqual(["Turn timeout: 500ms (settings)"]);
