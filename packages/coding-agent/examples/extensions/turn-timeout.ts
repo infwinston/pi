@@ -1,5 +1,5 @@
 /**
- * Give each model reply and its tool calls one shared deadline.
+ * Give each user request one deadline across all model replies, tools and retries.
  * Load with `pi -e ./turn-timeout.ts`. Set `turnTimeoutMs` in settings.json or use
  * /turn-timeout [90s | 1500ms | off | reset]. The default is off.
  */
@@ -11,35 +11,37 @@ const ENTRY = "pi.turn-timeout";
 // Node treats delays above this limit as 1 ms.
 const MAX_MS = 2_147_483_647;
 
-interface TimedTurn {
-	turnIndex: number;
+interface TimedRequest {
 	limitMs: number;
 	deadline: number;
-	timer: ReturnType<typeof setTimeout>;
+	timer?: ReturnType<typeof setTimeout>;
 	signal?: AbortSignal;
 }
 
 export default function turnTimeout(pi: ExtensionAPI) {
 	let defaultMs: number | undefined;
 	let overrideMs: number | undefined;
-	let turn: TimedTurn | undefined;
+	let request: TimedRequest | undefined;
 	let toolAllowed = true;
 	let registered = false;
 	let pendingToolChange = false;
 
-	function clearTurn() {
-		if (!turn) return;
-		clearTimeout(turn.timer);
-		turn.signal?.removeEventListener("abort", clearTurn);
-		turn = undefined;
+	function clearRequest() {
+		if (!request) return;
+		clearTimeout(request.timer);
+		request.signal?.removeEventListener("abort", clearRequest);
+		request = undefined;
 	}
 
-	function expire(ctx: ExtensionContext) {
-		if (!turn) return;
-		const { limitMs } = turn;
-		clearTurn();
+	function expireIfDue(ctx: ExtensionContext): boolean {
+		if (!request || performance.now() < request.deadline) return false;
+		const { limitMs } = request;
+		clearRequest();
+		// A preceding agent_settled handler can still be running after Pi becomes idle.
+		if (ctx.isIdle()) return true;
 		ctx.abort();
-		report(ctx, `Turn timed out after ${format(limitMs)}.`, "error");
+		report(ctx, `Request timed out after ${format(limitMs)}.`, "error");
+		return true;
 	}
 
 	function syncTool() {
@@ -50,20 +52,20 @@ export default function turnTimeout(pi: ExtensionAPI) {
 			pi.registerTool({
 				name: TOOL,
 				label: "Time remaining",
-				description: "Check seconds left in this turn. The next reply gets a fresh limit.",
-				promptSnippet: "Check the current turn's remaining time",
+				description: "Check seconds left for the entire user request, including all replies, tools and retries.",
+				promptSnippet: "Check the current request's remaining time",
 				promptGuidelines: [
-					"Use time_remaining to check how much time is left when the tool runs. The result describes the previous turn by the time you receive it. Your current turn has a fresh time limit.",
+					"Use time_remaining before long operations or when unsure what fits. The clock keeps running after each check. Leave time for your final answer.",
 				],
 				parameters: Type.Object({}, { additionalProperties: false }),
 				async execute() {
-					if (!turn) throw new Error("No timed turn is active.");
-					const remainingSeconds = Math.max(0, Math.ceil(turn.deadline - performance.now())) / 1000;
-					const limitSeconds = turn.limitMs / 1000;
-					const text = `${remainingSeconds} of ${limitSeconds} seconds left when checked in turn ${turn.turnIndex + 1}.`;
+					if (!request) throw new Error("No timed request is active.");
+					const remainingSeconds = Math.max(0, Math.ceil(request.deadline - performance.now())) / 1000;
+					const limitSeconds = request.limitMs / 1000;
+					const text = `${remainingSeconds} of ${limitSeconds} seconds left for this request when checked.`;
 					return {
 						content: [{ type: "text", text }],
-						details: { turnIndex: turn.turnIndex, remainingSeconds, limitSeconds },
+						details: { remainingSeconds, limitSeconds },
 					};
 				},
 			});
@@ -75,8 +77,8 @@ export default function turnTimeout(pi: ExtensionAPI) {
 		pi.setActiveTools(enabled ? [...tools, TOOL] : tools.filter((name) => name !== TOOL));
 	}
 
-	function finishTurn() {
-		clearTurn();
+	function finishRequest() {
+		clearRequest();
 		if (pendingToolChange) syncTool();
 	}
 
@@ -94,11 +96,11 @@ export default function turnTimeout(pi: ExtensionAPI) {
 		syncTool();
 	});
 	pi.on("session_tree", syncTool);
-	pi.on("session_shutdown", clearTurn);
-	pi.on("agent_end", finishTurn);
+	pi.on("session_shutdown", clearRequest);
+	pi.on("agent_settled", finishRequest);
 
 	pi.registerCommand("turn-timeout", {
-		description: "Show or set the time limit per turn: 90s, 1500ms, off or reset",
+		description: "Show or set the time limit per user request: 90s, 1500ms, off or reset",
 		async handler(args, ctx) {
 			const argument = args.trim();
 			if (argument) {
@@ -109,56 +111,68 @@ export default function turnTimeout(pi: ExtensionAPI) {
 				}
 				pi.appendEntry(ENTRY, { sessionId: ctx.sessionManager.getSessionId(), timeoutMs: value });
 				overrideMs = value ?? undefined;
-				// Keep the tool available to the current batch even when switching timing off.
-				if (ctx.signal) pendingToolChange = true;
+				// Keep the current request's tool selection through retries and continuations.
+				if (!ctx.isIdle()) pendingToolChange = true;
 				else syncTool();
 			}
 			const source = overrideMs !== undefined ? "session" : defaultMs !== undefined ? "settings" : "default";
-			const when = ctx.signal ? " next turn" : "";
-			report(ctx, `Turn timeout${when}: ${format(overrideMs ?? defaultMs ?? 0)} (${source})`);
+			const label = ctx.isIdle() ? "Request timeout" : "Next request timeout";
+			report(ctx, `${label}: ${format(overrideMs ?? defaultMs ?? 0)} (${source})`);
 		},
 	});
 
-	pi.on("turn_start", ({ turnIndex }, ctx) => {
-		clearTurn();
+	// This is the first event for an accepted request. Input can be handled or rejected
+	// without starting a run. Queued messages inside this run don't restart the clock.
+	pi.on("before_agent_start", () => {
+		finishRequest();
 		const limitMs = overrideMs ?? defaultMs;
-		const signal = ctx.signal;
-		if (!limitMs || signal?.aborted) return;
-		const current = {
-			turnIndex,
-			limitMs,
-			deadline: performance.now() + limitMs,
-			signal,
-			timer: setTimeout(() => {
-				if (turn === current) expire(ctx);
-			}, limitMs),
-		};
-		turn = current;
-		signal?.addEventListener("abort", clearTurn, { once: true });
+		if (limitMs) request = { limitMs, deadline: performance.now() + limitMs };
 	});
 
-	// before_agent_start runs only once per prompt. A change during a tool batch must be
-	// visible on the very next request, without writing a deadline into the transcript.
-	pi.on("context_with_system", ({ messages }) => {
+	pi.on("agent_start", (_event, ctx) => {
+		const current = request;
+		if (!current) return;
+		const signal = ctx.signal;
+		if (signal?.aborted) {
+			clearRequest();
+			return;
+		}
+		// Each low-level run has a new signal. Keep one deadline even in retry backoff.
+		current.signal = signal;
+		signal?.addEventListener("abort", clearRequest, { once: true });
+		if (expireIfDue(ctx) || current.timer !== undefined) return;
+
+		// Count preparation time but only arm once Pi starts: failed preparation has
+		// no agent_settled event. Recheck the deadline because timers may wake early.
+		const check = () => {
+			if (request !== current || expireIfDue(ctx)) return;
+			current.timer = setTimeout(check, Math.ceil(current.deadline - performance.now()));
+		};
+		check();
+	});
+	pi.on("agent_end", (_event, ctx) => {
+		request?.signal?.removeEventListener("abort", clearRequest);
+		expireIfDue(ctx);
+	});
+
+	// Don't persist the request's limit as a permanent instruction in the session.
+	pi.on("context_with_system", ({ messages }, ctx) => {
 		const head = messages[0];
-		if (!turn || head?.role !== "system") return;
+		if (expireIfDue(ctx) || !request || head?.role !== "system") return;
 		const guidance = [
-			`Each turn has a ${format(turn.limitMs)} limit shared by your reply and all its tool calls. If you exceed this time limit, Pi will terminate your turn. Pi asks running tools to stop, but they may finish late. Each new reply gets a fresh limit.`,
-			"Plan your work within this limit. Before starting an operation, check whether it is likely to finish in time. If not, split it into smaller steps across turns or defer it.",
+			`This entire user request has a ${format(request.limitMs)} time limit. All replies, tool calls and retries share one countdown. It does not reset between replies.`,
+			"If you exceed this time limit, Pi will terminate the request. Pi asks running tools to stop, but they may finish late.",
+			"Plan your work within the remaining time. Avoid starting operations unlikely to finish in time. If necessary, report partial progress and what remains.",
 		].join("\n");
 		head.sections = { ...head.sections, turn_timeout: `<turn_timeout>\n${guidance}\n</turn_timeout>` };
 	});
 
 	// Synchronous work can cross the deadline before the timer gets an event-loop tick.
 	pi.on("tool_call", (_event, ctx) => {
-		if (turn && performance.now() >= turn.deadline) {
-			expire(ctx);
-			return { block: true, reason: "Turn timed out", terminate: true };
-		}
+		if (expireIfDue(ctx)) return { block: true, reason: "Request timed out", terminate: true };
 	});
 	pi.on("turn_end", (_event, ctx) => {
-		if (turn && performance.now() >= turn.deadline) expire(ctx);
-		finishTurn();
+		expireIfDue(ctx);
 	});
 }
 

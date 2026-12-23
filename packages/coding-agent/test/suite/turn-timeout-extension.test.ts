@@ -40,7 +40,7 @@ describe("turn-timeout extension", () => {
 	it("adds no clock, guidance or timer without a limit", async () => {
 		const h = await setup();
 		await h.session.prompt("/turn-timeout");
-		expect(h.notices).toEqual(["Turn timeout: off (default)"]);
+		expect(h.notices).toEqual(["Request timeout: off (default)"]);
 		expect(h.session.getAllTools().some((tool) => tool.name === "time_remaining")).toBe(false);
 		vi.useFakeTimers();
 		let prompt = "";
@@ -58,45 +58,259 @@ describe("turn-timeout extension", () => {
 		expect(prompt).not.toContain("time_remaining");
 	});
 
-	it("shares time across a reply and its tools and refreshes it after a pause between turns", async () => {
+	it("shares one countdown across model replies, tools and the pauses between them", async () => {
 		const h = await setup(90000);
 		h.session.agent.toolExecution = "sequential";
 		vi.useFakeTimers();
 		let clockCalls = 0;
 		h.session.subscribe((event) => {
 			if (event.type === "tool_execution_start" && ++clockCalls === 2) vi.advanceTimersByTime(30000);
-			if (event.type === "turn_end") vi.advanceTimersByTime(100000);
+			if (event.type === "turn_end") vi.advanceTimersByTime(5000);
 		});
-		let prompt = "";
+		const prompts: string[] = [];
 		h.setResponses([
 			(context) => {
-				prompt = getCurrentSystemPrompt(context.messages);
+				prompts.push(getCurrentSystemPrompt(context.messages));
 				vi.advanceTimersByTime(25000);
 				return fauxAssistantMessage([fauxToolCall("time_remaining", {}), fauxToolCall("time_remaining", {})], {
 					stopReason: "toolUse",
 				});
 			},
-			fauxAssistantMessage(fauxToolCall("time_remaining", {}), { stopReason: "toolUse" }),
+			(context) => {
+				prompts.push(getCurrentSystemPrompt(context.messages));
+				return fauxAssistantMessage(fauxToolCall("time_remaining", {}), { stopReason: "toolUse" });
+			},
 			fauxAssistantMessage("done"),
 		]);
 		await h.session.prompt("go");
-		expect(prompt).toContain("Each turn has a 90s limit shared by your reply and all its tool calls.");
-		expect(prompt).toContain("If you exceed this time limit, Pi will terminate your turn.");
-		expect(prompt).toContain("Pi asks running tools to stop, but they may finish late.");
-		expect(prompt).toContain("Plan your work within this limit.");
-		expect(prompt).toContain("Before starting an operation, check whether it is likely to finish in time.");
-		expect(prompt).toContain("split it into smaller steps across turns or defer it");
-		expect(prompt).toContain("Use time_remaining to check how much time is left when the tool runs.");
-		expect(prompt).toContain("The result describes the previous turn by the time you receive it.");
-		expect(prompt).toContain("Your current turn has a fresh time limit.");
+		for (const prompt of prompts) {
+			expect(prompt).toContain("This entire user request has a 90s time limit.");
+			expect(prompt).toContain("All replies, tool calls and retries share one countdown.");
+			expect(prompt).toContain("If you exceed this time limit, Pi will terminate the request.");
+			expect(prompt).toContain("Pi asks running tools to stop, but they may finish late.");
+			expect(prompt).toContain("Plan your work within the remaining time.");
+			expect(prompt).toContain("Use time_remaining before long operations or when unsure what fits.");
+			expect(prompt).not.toContain("fresh limit");
+		}
 		expect(h.session.messages.filter((m) => m.role === "toolResult").map(getMessageText)).toEqual([
-			"65 of 90 seconds left when checked in turn 1.",
-			"35 of 90 seconds left when checked in turn 1.",
-			"90 of 90 seconds left when checked in turn 2.",
+			"65 of 90 seconds left for this request when checked.",
+			"35 of 90 seconds left for this request when checked.",
+			"30 of 90 seconds left for this request when checked.",
 		]);
 		expect(h.notices).toEqual([]);
 		expect(vi.getTimerCount()).toBe(0);
 	});
+
+	it("stops an 810ms tool loop at 500ms, then gives the next request a fresh budget", async () => {
+		const starts: number[] = [];
+		const aborts: number[] = [];
+		const h = await setup(500, {
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "step",
+						label: "Step",
+						description: "A short step",
+						parameters: Type.Object({}),
+						async execute(_id, _params, signal) {
+							starts.push(performance.now());
+							const onAbort = () => aborts.push(performance.now());
+							signal?.addEventListener("abort", onAbort);
+							vi.advanceTimersByTime(230);
+							signal?.removeEventListener("abort", onAbort);
+							return { content: [{ type: "text", text: "step" }], details: {} };
+						},
+					});
+				},
+			],
+		});
+		vi.useFakeTimers();
+		const step = () => {
+			vi.advanceTimersByTime(30);
+			return fauxAssistantMessage(fauxToolCall("step", {}), { stopReason: "toolUse" });
+		};
+		h.setResponses([
+			step,
+			step,
+			step,
+			() => {
+				vi.advanceTimersByTime(30);
+				return fauxAssistantMessage("all done");
+			},
+		]);
+		await h.session.prompt("go");
+		expect(starts).toEqual([30, 290]);
+		expect(aborts).toEqual([500]);
+		expect(h.notices).toEqual(["Request timed out after 500ms."]);
+		expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
+		vi.advanceTimersByTime(10000);
+		h.setResponses([
+			fauxAssistantMessage(fauxToolCall("time_remaining", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await h.session.prompt("new request");
+		expect(h.eventsOfType("tool_execution_end").at(-1)?.result.details).toEqual({
+			remainingSeconds: 0.5,
+			limitSeconds: 0.5,
+		});
+		expect(h.eventsOfType("agent_settled")[1].aborted).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("counts time spent in delayed preparation and turn_start hooks before the first model reply", async () => {
+		const h = await setup(500, {
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => {
+						vi.advanceTimersByTime(200);
+					});
+					pi.on("turn_start", () => {
+						vi.advanceTimersByTime(200);
+					});
+				},
+			],
+		});
+		vi.useFakeTimers();
+		h.setResponses([
+			() => {
+				vi.advanceTimersByTime(101);
+				return fauxAssistantMessage("too late");
+			},
+		]);
+		await h.session.prompt("go");
+		expect(h.notices).toEqual(["Request timed out after 500ms."]);
+		expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
+	});
+
+	it("expires immediately at agent_start if preparation used up the budget", async () => {
+		const h = await setup(100, {
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => {
+						vi.advanceTimersByTime(150);
+					});
+				},
+			],
+		});
+		vi.useFakeTimers();
+		const aborted: boolean[] = [];
+		h.setResponses([
+			(_context, options) => {
+				aborted.push(options?.signal?.aborted ?? false);
+				return fauxAssistantMessage("too late");
+			},
+		]);
+		await h.session.prompt("go");
+		expect(aborted).not.toContain(false);
+		expect(h.notices).toEqual(["Request timed out after 100ms."]);
+		expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("leaves no live timer after failed preparation and does not charge idle time to the next request", async () => {
+		const h = await setup(100, {
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						if (event.messageType === "user" && event.prompt === "invalid") {
+							event.systemPromptOptions.sections["invalid section"] = "rejected during preparation";
+						}
+					});
+				},
+			],
+		});
+		vi.useFakeTimers();
+		await expect(h.session.prompt("invalid")).rejects.toThrow("Invalid system prompt section name");
+		expect(h.eventsOfType("agent_settled")).toHaveLength(0);
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(5000);
+		h.setResponses([fauxAssistantMessage("recovered")]);
+		await h.session.prompt("go");
+		expect(h.session.getLastAssistantText()).toBe("recovered");
+		expect(h.notices).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(["steer", "followUp"] as const)("does not reset when Pi delivers a queued %s message", async (kind) => {
+		const h = await setup(500);
+		vi.useFakeTimers();
+		h.setResponses([
+			async () => {
+				vi.advanceTimersByTime(300);
+				await h.session[kind]("queued");
+				return fauxAssistantMessage("first");
+			},
+			fauxAssistantMessage(fauxToolCall("time_remaining", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await h.session.prompt("go");
+		expect(h.eventsOfType("tool_execution_end")[0].result.details).toEqual({
+			remainingSeconds: 0.2,
+			limitSeconds: 0.5,
+		});
+		expect(h.eventsOfType("agent_settled")).toHaveLength(1);
+	});
+
+	it("does not restart the clock for a continuation requested before settlement", async () => {
+		let continued = false;
+		const h = await setup(500, {
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_before_settle", () => {
+						if (continued) return;
+						continued = true;
+						vi.advanceTimersByTime(300);
+						return {
+							entries: [{ type: "custom_message", customType: "continue", content: "continue", display: false }],
+							continue: true,
+						};
+					});
+				},
+			],
+		});
+		vi.useFakeTimers();
+		h.setResponses([
+			fauxAssistantMessage("first"),
+			() => {
+				vi.advanceTimersByTime(201);
+				return fauxAssistantMessage("late");
+			},
+		]);
+		await h.session.prompt("go");
+		expect(h.eventsOfType("agent_start")).toHaveLength(2);
+		expect(h.notices).toEqual(["Request timed out after 500ms."]);
+		expect(h.eventsOfType("agent_settled")).toEqual([{ type: "agent_settled", aborted: true }]);
+	});
+
+	it.each([100, 1000])(
+		"counts retry backoff (%i ms) and the next attempt against the original limit",
+		async (baseDelayMs) => {
+			const h = await setup(500, { settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs } } });
+			vi.useFakeTimers();
+			const retry = Promise.withResolvers<void>();
+			h.session.subscribe((event) => {
+				if (event.type === "auto_retry_start") retry.resolve();
+			});
+			h.setResponses([
+				() => {
+					vi.advanceTimersByTime(300);
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+				},
+				() => {
+					vi.advanceTimersByTime(150);
+					return fauxAssistantMessage("late");
+				},
+			]);
+			const run = h.session.prompt("go");
+			await retry.promise;
+			await vi.advanceTimersByTimeAsync(Math.min(200, baseDelayMs));
+			await run;
+			expect(h.faux.state.callCount).toBe(baseDelayMs === 100 ? 2 : 1);
+			expect(h.notices).toEqual(["Request timed out after 500ms."]);
+			expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
+			expect(vi.getTimerCount()).toBe(0);
+		},
+	);
 
 	it("warns the model and cancels streaming even with tools disabled, then accepts another prompt", async () => {
 		const h = await setup(50, { initialActiveToolNames: [], allowedToolNames: [] });
@@ -118,12 +332,12 @@ describe("turn-timeout extension", () => {
 			fauxAssistantMessage("recovered"),
 		]);
 		await h.session.prompt("go");
-		expect(prompt).toContain("50ms limit");
-		expect(prompt).toContain("If you exceed this time limit, Pi will terminate your turn.");
+		expect(prompt).toContain("50ms time limit");
+		expect(prompt).toContain("If you exceed this time limit, Pi will terminate the request.");
 		expect(prompt).toContain("Pi asks running tools to stop, but they may finish late.");
-		expect(prompt).toContain("split it into smaller steps across turns or defer it");
+		expect(prompt).toContain("Avoid starting operations unlikely to finish in time");
 		expect(prompt).not.toContain("time_remaining");
-		expect(h.notices).toEqual(["Turn timed out after 50ms."]);
+		expect(h.notices).toEqual(["Request timed out after 50ms."]);
 		expect(h.eventsOfType("agent_settled")).toEqual([{ type: "agent_settled", aborted: true }]);
 		expect(h.eventsOfType("agent_end")[0].willRetry).toBe(false);
 		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
@@ -143,7 +357,7 @@ describe("turn-timeout extension", () => {
 			fauxAssistantMessage("not reached"),
 		]);
 		await h.session.prompt("go");
-		expect(h.notices).toEqual(["Turn timed out after 50ms."]);
+		expect(h.notices).toEqual(["Request timed out after 50ms."]);
 		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
 		expect(h.getPendingResponseCount()).toBe(1);
 	});
@@ -181,14 +395,14 @@ describe("turn-timeout extension", () => {
 		]);
 		await h.session.prompt("go");
 		expect(signals).toEqual([true, true]);
-		expect(h.notices).toEqual(["Turn timed out after 100ms."]);
+		expect(h.notices).toEqual(["Request timed out after 100ms."]);
 		expect(h.eventsOfType("turn_end")[0].toolResults.map(getMessageText)).toEqual(["late", "Operation aborted"]);
 		expect(h.sessionManager.buildSessionContext().messages.filter((m) => m.role === "toolResult")).toHaveLength(2);
 		expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("applies commands during a batch to the next turn's clock, tool and prompt only", async () => {
+	it("applies commands during a batch to the next request's clock, tool and prompt only", async () => {
 		const h = await setup(100);
 		vi.useFakeTimers();
 		const tools: string[][] = [];
@@ -204,23 +418,35 @@ describe("turn-timeout extension", () => {
 			(context) => {
 				tools.push(getCurrentTools(context.messages).map((tool) => tool.name));
 				prompts.push(getCurrentSystemPrompt(context.messages));
-				vi.advanceTimersByTime(500);
+				vi.advanceTimersByTime(25);
 				return fauxAssistantMessage("done");
 			},
 		]);
 		await h.session.prompt("go");
 		expect(tools[0]).toContain("time_remaining");
-		expect(tools[1]).not.toContain("time_remaining");
-		expect(prompts[0]).toContain("100ms limit");
-		expect(prompts[1]).not.toContain("turn_timeout");
+		expect(tools[1]).toContain("time_remaining");
+		expect(prompts[0]).toContain("100ms time limit");
+		expect(prompts[1]).toContain("100ms time limit");
 		expect(prompts[0]).toContain("Use time_remaining");
-		expect(prompts[1]).not.toContain("Use time_remaining");
-		expect(prompts[1]).not.toContain("Pi will terminate your turn");
+		expect(prompts[1]).toContain("Use time_remaining");
 		expect(h.eventsOfType("turn_end")[0].toolResults[0].details).toMatchObject({
 			remainingSeconds: 0.05,
 			limitSeconds: 0.1,
 		});
-		expect(h.notices).toEqual(["Turn timeout next turn: off (session)"]);
+		expect(h.notices).toEqual(["Next request timeout: off (session)"]);
+		h.setResponses([
+			(context) => {
+				tools.push(getCurrentTools(context.messages).map((tool) => tool.name));
+				prompts.push(getCurrentSystemPrompt(context.messages));
+				vi.advanceTimersByTime(500);
+				return fauxAssistantMessage("untimed");
+			},
+		]);
+		await h.session.prompt("new request");
+		expect(tools[2]).not.toContain("time_remaining");
+		expect(prompts[2]).not.toContain("turn_timeout");
+		expect(prompts[2]).not.toContain("Use time_remaining");
+		expect(h.session.getLastAssistantText()).toBe("untimed");
 	});
 
 	it.each(["abort", "session_shutdown"] as const)(
@@ -258,12 +484,12 @@ describe("turn-timeout extension", () => {
 		const path = original.session.sessionFile!;
 		const fork = await setup(undefined, { sessionManager: SessionManager.forkFrom(path, dir, dir) });
 		await fork.session.prompt("/turn-timeout");
-		expect(fork.notices).toEqual(["Turn timeout: off (default)"]);
+		expect(fork.notices).toEqual(["Request timeout: off (default)"]);
 		expect(fork.session.getActiveToolNames()).not.toContain("time_remaining");
 		const resume = async () => setup(30000, { sessionManager: SessionManager.open(path) });
 		const resumed = await resume();
 		await resumed.session.prompt("/turn-timeout");
-		expect(resumed.notices).toEqual(["Turn timeout: 90s (session)"]);
+		expect(resumed.notices).toEqual(["Request timeout: 90s (session)"]);
 		expect(resumed.session.getActiveToolNames()).toContain("time_remaining");
 		const excluded = await setup(30000, { sessionManager: SessionManager.open(path), excludedToolNames: ["time_*"] });
 		expect(excluded.session.getActiveToolNames()).not.toContain("time_remaining");
@@ -275,12 +501,12 @@ describe("turn-timeout extension", () => {
 		});
 		const off = await resume();
 		await off.session.prompt("/turn-timeout");
-		expect(off.notices).toEqual(["Turn timeout: off (session)"]);
+		expect(off.notices).toEqual(["Request timeout: off (session)"]);
 		expect(off.session.getActiveToolNames()).not.toContain("time_remaining");
 		await off.session.prompt("/turn-timeout reset");
 		const reset = await resume();
 		await reset.session.prompt("/turn-timeout");
-		expect(reset.notices).toEqual(["Turn timeout: 30s (settings)"]);
+		expect(reset.notices).toEqual(["Request timeout: 30s (settings)"]);
 		expect(reset.session.getActiveToolNames()).toContain("time_remaining");
 		expect(reset.session.messages).toEqual([]);
 	});
@@ -297,11 +523,11 @@ describe("turn-timeout extension", () => {
 			},
 		]);
 		await h.session.prompt("go");
-		expect(prompt).toContain("Plan your work within this limit.");
+		expect(prompt).toContain("Plan your work within the remaining time.");
 		expect(prompt).not.toContain("time_remaining");
 		expect(h.session.getActiveToolNames()).toEqual(["read"]);
 		await h.session.prompt("/turn-timeout");
-		expect(h.notices).toEqual(["Turn timeout: 500ms (settings)"]);
+		expect(h.notices).toEqual(["Request timeout: 500ms (settings)"]);
 	});
 
 	it("rejects malformed settings and invalid commands without replacing a valid override", async () => {
@@ -315,7 +541,7 @@ describe("turn-timeout extension", () => {
 		}
 		expect(h.sessionManager.getEntryCount()).toBe(count);
 		await h.session.prompt("/turn-timeout");
-		expect(h.notices.at(-1)).toBe("Turn timeout: 1500ms (session)");
+		expect(h.notices.at(-1)).toBe("Request timeout: 1500ms (session)");
 		expect(h.faux.state.callCount).toBe(0);
 	});
 

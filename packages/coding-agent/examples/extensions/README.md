@@ -18,7 +18,7 @@ cp permission-gate.ts ~/.pi/agent/extensions/
 
 | Extension | Description |
 |-----------|-------------|
-| [`turn-timeout.ts`](#turn-timeout) | Limit each reply and its tool calls, with saved session overrides and a `time_remaining` tool |
+| [`turn-timeout.ts`](#turn-timeout) | Limit each user request across replies, tool calls and retries, with saved session overrides and a `time_remaining` tool |
 | `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
 | `project-trust.ts` | Demonstrates the `project_trust` event for user/global and CLI extensions |
 | `protected-paths.ts` | Blocks writes to protected paths (.env, .git/, node_modules/) |
@@ -152,20 +152,22 @@ For automatic loading, copy that single file into `~/.pi/agent/extensions/` or a
 
 | Command | Effect |
 |---|---|
-| `/turn-timeout` | Show the next turn's limit and source: session, settings or default. |
+| `/turn-timeout` | Show the next request's limit and source: session, settings or default. |
 | `/turn-timeout 90s` | Save a session limit in whole seconds or milliseconds (for example, `1500ms`). |
 | `/turn-timeout off` | Save no limit for this session. |
 | `/turn-timeout reset` | Follow the current settings again. |
 
-The default is off. For a minute per turn, add `"turnTimeoutMs": 60000` to user or trusted project `settings.json`. Use whole milliseconds from 0 (off) to 2,147,483,647. This is an extension setting, not part of Pi's built-in settings schema. The extension sees Pi's merged settings, not the source file. A trusted project value overrides the user value. Invalid settings produce a warning and no default limit; invalid commands leave the saved override unchanged.
+The default is off. For a minute per request, add `"turnTimeoutMs": 60000` to user or trusted project `settings.json`. Use whole milliseconds from 0 (off) to 2,147,483,647. This is an extension setting, not part of Pi's built-in settings schema. The extension sees Pi's merged settings, not the source file. A trusted project value overrides the user value. Invalid settings produce a warning and no default limit; invalid commands leave the saved override unchanged.
 
-Changes apply next turn. A session override takes precedence across branches and resumes, even if the settings changed. Pi saves it as session metadata once the session has a conversation. New sessions, forks and clones do not inherit it. Load the extension again when resuming.
+Changes apply to the next request, not the one in progress. A session override takes precedence across branches and resumes, even if the settings changed. Pi saves it as session metadata once the session has a conversation. New sessions, forks and clones do not inherit it. Load the extension again when resuming.
 
-Each turn shares one clock across the model reply and all its tools. Even with tools disabled, the extension warns the model that Pi will terminate the turn if it exceeds the limit and asks it to split or defer work unlikely to finish in time.
+**One countdown per request.** With a 90-second limit, if the first reply and its tools use 60 seconds, the next reply has about 30 seconds left. More model calls, tools, retries, retry delays and automatic continuations all use that same budget. Steering and follow-up messages that Pi folds into the active run do not restart the clock. A new prompt after Pi has settled gets a fresh budget.
 
-When available, the read-only `time_remaining` tool reports how much time was left when it ran. The model receives the result in the next turn. For example, if the tool reports 10 seconds left in a 90-second turn, the next reply starts with a fresh 90 seconds, not 10. To hide the tool without disabling timing, use `--exclude-tools time_remaining`. Explicit tool allowlists and `--no-tools` still apply. It's an extension tool, not a built-in.
+The clock starts when the extension receives `before_agent_start`, once Pi has accepted the request. Earlier input handling, authentication, initial compaction and earlier handlers for that event aren't counted. Pi may fail during preparation without emitting a settlement event, so the timer is armed at `agent_start` using only the time left. If preparation used the entire budget, the extension requests cancellation then. It keeps the timer until `agent_settled`, cancellation or shutdown.
 
-Cancellation is cooperative. At zero the extension calls `ctx.abort()` and reports the timeout in the UI or on stderr. Pi keeps completed edits, records tool results and skips automatic retries. A tool that ignores cancellation can finish late. After a tool batch, stock Pi may still call the provider with an already-aborted signal; an extension cannot veto that continuation. Native session events and exit codes follow Pi's normal abort behavior, not a distinct timeout status. Provider and shell timeouts are unchanged.
+The model is warned that exceeding the limit terminates the request, even with tools disabled. When available, the read-only `time_remaining` tool reports how many seconds were left when checked. The clock continues running while the model receives the result. To hide the tool without disabling timing, use `--exclude-tools time_remaining`. Explicit tool allowlists and `--no-tools` still apply. It's an extension tool, not a built-in.
+
+Cancellation is cooperative. At zero the extension calls `ctx.abort()` and reports the timeout in the UI or on stderr. Pi keeps completed edits, records tool results and cancels pending retries. Synchronous code blocking Pi's event loop can delay the timeout signal, and a tool that ignores cancellation can finish late. After a tool batch, stock Pi may still call the provider with an already-aborted signal; an extension cannot veto that continuation. Native session events and exit codes follow Pi's normal abort behavior, not a distinct timeout status. Provider and shell timeouts are unchanged.
 
 ## Writing Extensions
 
