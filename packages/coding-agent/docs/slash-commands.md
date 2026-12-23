@@ -11,10 +11,16 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/settings` | Open settings |
 | `/model [provider/model]` | Select a model |
 | `/thinking [level]` | Set the thinking level |
+| `/turn-timeout` | Show the next turn's limit and its source |
+| `/turn-timeout 90s` | Save a session limit in whole seconds or milliseconds (for example, `1500ms`) |
+| `/turn-timeout off` | Save no limit for this session |
+| `/turn-timeout reset` | Remove the override and follow [settings](settings.md#turn-time-limits) again |
 | `/scoped-models` | Configure the models used by interactive cycling |
 | `/login [provider]` | Add provider authentication |
 | `/logout` | Remove provider authentication |
 | `/llama` | Manage models on the configured llama.cpp router |
+
+Turn timeout changes apply from the next turn. The override follows the session across branches and resumes, not into a new session, fork or clone. As with other session metadata, Pi writes it to disk once the session has a conversation.
 
 ## Sessions and context
 

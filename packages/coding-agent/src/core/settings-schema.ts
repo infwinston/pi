@@ -1,6 +1,7 @@
 import { type Static, type TSchemaOptions, Type } from "typebox";
 import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
+import { MAX_TURN_TIMEOUT_MS } from "./turn-timeout.ts";
 
 function nonNegativeSafeInteger(options: { default?: number } = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
@@ -272,6 +273,14 @@ export const SettingsSchema = Type.Object(
 		followUpMode: Type.Optional(
 			Type.Union([Type.Literal("all"), Type.Literal("one-at-a-time")], {
 				default: SETTINGS_DEFAULTS.followUpMode,
+			}),
+		),
+		turnTimeoutMs: Type.Optional(
+			Type.Integer({
+				description: "Time limit for one model reply and its tool calls, in milliseconds. 0 disables it.",
+				minimum: 0,
+				maximum: MAX_TURN_TIMEOUT_MS,
+				default: SETTINGS_DEFAULTS.turnTimeoutMs,
 			}),
 		),
 		theme: Type.Optional(Type.String()),

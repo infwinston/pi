@@ -26,6 +26,7 @@ import type {
 	TuiMode,
 	WarningSettings,
 } from "./settings-schema.ts";
+import { isTurnTimeoutMs, MAX_TURN_TIMEOUT_MS, validateTurnTimeoutMs } from "./turn-timeout.ts";
 
 export type {
 	BranchSummarySettings,
@@ -136,9 +137,9 @@ function mergeDefaultTools(base: string[] | undefined, overrides: string[] | und
  * Resolve a merged `defaultTools` list: plain names replace `DEFAULT_TOOL_NAMES`, then `+name` adds
  * and `-name` removes a tool, in list order.
  */
-function resolveDefaultTools(entries: string[]): string[] {
+function resolveDefaultTools(entries: string[], defaults: readonly string[]): string[] {
 	const plain = entries.filter((entry) => !isToolModifier(entry));
-	return applyToolModifiers(plain.length > 0 || entries.length === 0 ? plain : DEFAULT_TOOL_NAMES, entries);
+	return applyToolModifiers(plain.length > 0 || entries.length === 0 ? plain : defaults, entries);
 }
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
@@ -389,7 +390,18 @@ export class SettingsManager {
 		projectTrusted = true,
 	): { settings: Settings; error: Error | null } {
 		try {
-			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
+			const settings = SettingsManager.loadFromStorage(storage, scope, projectTrusted);
+			if (settings.turnTimeoutMs !== undefined && !isTurnTimeoutMs(settings.turnTimeoutMs)) {
+				// Keep other settings (notably tool restrictions) on initial load. Reload keeps the last valid layer.
+				delete settings.turnTimeoutMs;
+				return {
+					settings,
+					error: new Error(
+						`Invalid turnTimeoutMs setting: expected whole milliseconds from 0 to ${MAX_TURN_TIMEOUT_MS}`,
+					),
+				};
+			}
+			return { settings, error: null };
 		} catch (error) {
 			return { settings: {}, error: error as Error };
 		}
@@ -543,6 +555,7 @@ export class SettingsManager {
 
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
+		if (overrides.turnTimeoutMs !== undefined) validateTurnTimeoutMs(overrides.turnTimeoutMs);
 		this.settings = deepMergeSettings(this.settings, overrides);
 	}
 
@@ -949,6 +962,24 @@ export class SettingsManager {
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? SETTINGS_DEFAULTS.retry.baseDelayMs,
 			maxAgentDelayMs: this.settings.retry?.maxAgentDelayMs ?? SETTINGS_DEFAULTS.retry.maxAgentDelayMs,
 		};
+	}
+
+	getTurnTimeoutMs(): number {
+		return this.settings.turnTimeoutMs ?? SETTINGS_DEFAULTS.turnTimeoutMs;
+	}
+
+	getTurnTimeoutSource(): "project" | "user" | "default" | "override" {
+		const value = this.settings.turnTimeoutMs;
+		if (value === undefined) return "default";
+		if (value !== (this.projectSettings.turnTimeoutMs ?? this.globalSettings.turnTimeoutMs)) return "override";
+		return this.projectSettings.turnTimeoutMs !== undefined ? "project" : "user";
+	}
+
+	setTurnTimeoutMs(timeoutMs: number): void {
+		validateTurnTimeoutMs(timeoutMs);
+		this.globalSettings.turnTimeoutMs = timeoutMs;
+		this.markModified("turnTimeoutMs");
+		this.save();
 	}
 
 	getHttpIdleTimeoutMs(): number {
@@ -1360,10 +1391,13 @@ export class SettingsManager {
 	}
 
 	/** The resolved `defaultTools` selection, or undefined when no settings layer sets it. */
-	getDefaultTools(): string[] | undefined {
+	getDefaultTools(defaults: readonly string[] = DEFAULT_TOOL_NAMES): string[] | undefined {
 		const tools = this.settings.defaultTools;
 		if (tools === undefined) return undefined;
-		return resolveDefaultTools(Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : []);
+		return resolveDefaultTools(
+			Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : [],
+			defaults,
+		);
 	}
 
 	setEnabledModels(patterns: string[] | undefined): void {

@@ -135,6 +135,7 @@ import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts"
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
+import { formatTurnTimeout, parseTurnTimeout } from "../../core/turn-timeout.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { getBranchSelection } from "../../core/virtual-models.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
@@ -643,6 +644,7 @@ export class InteractiveMode {
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
+	private turnTimeoutMessage?: string;
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
@@ -3470,6 +3472,11 @@ export class InteractiveMode {
 				await this.handleModelCommand(searchTerm);
 				return;
 			}
+			if (text === "/turn-timeout" || text.startsWith("/turn-timeout ")) {
+				this.editor.setText("");
+				this.handleTurnTimeoutCommand(text.slice("/turn-timeout".length).trim());
+				return;
+			}
 			if (text === "/thinking" || text.startsWith("/thinking ")) {
 				const searchTerm = text.startsWith("/thinking ") ? text.slice(10).trim() : undefined;
 				this.editor.setText("");
@@ -3684,6 +3691,14 @@ export class InteractiveMode {
 				}
 				break;
 
+			case "turn_timeout": {
+				this.restoreQueuedMessagesToEditor();
+				const message = `Turn timed out after ${formatTurnTimeout(event.timeoutMs)}.`;
+				if (this.streamingComponent) this.turnTimeoutMessage = message;
+				else this.showError(message);
+				break;
+			}
+
 			case "turn_start":
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
@@ -3834,6 +3849,8 @@ export class InteractiveMode {
 							retryAttempt > 0
 								? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
 								: "Operation aborted";
+						errorMessage = this.turnTimeoutMessage ?? errorMessage;
+						this.turnTimeoutMessage = undefined;
 						this.streamingMessage.errorMessage = errorMessage;
 					}
 					this.streamingComponent.updateContent(this.streamingMessage, false);
@@ -3917,6 +3934,10 @@ export class InteractiveMode {
 			}
 
 			case "agent_end":
+				if (this.turnTimeoutMessage) {
+					this.showError(this.turnTimeoutMessage);
+					this.turnTimeoutMessage = undefined;
+				}
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(false);
 				}
@@ -5518,6 +5539,17 @@ export class InteractiveMode {
 			);
 			return { component: selector, focus: selector.getSettingsList() };
 		});
+	}
+
+	private handleTurnTimeoutCommand(argument: string): void {
+		try {
+			if (argument) this.session.setTurnTimeout(parseTurnTimeout(argument));
+			const { timeoutMs, source } = this.session.getTurnTimeout();
+			const when = this.session.isStreaming ? " next turn" : "";
+			this.showStatus(`Turn timeout${when}: ${formatTurnTimeout(timeoutMs)} (${source})`);
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
 	}
 
 	private handleThinkingCommand(searchTerm?: string): void {

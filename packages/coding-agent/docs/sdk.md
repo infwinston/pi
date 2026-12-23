@@ -69,6 +69,19 @@ A steering message enters after the current assistant turn and its tool calls. A
 
 `abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
 
+### Turn time limits
+
+```typescript
+session.setTurnTimeout(90_000); // milliseconds; saved with this session
+const { timeoutMs, source } = session.getTurnTimeout(); // 90000, "session"
+session.setTurnTimeout(0); // keep this session unlimited
+session.setTurnTimeout(undefined); // follow turnTimeoutMs in settings
+```
+
+Changes apply to the next turn. Values must be whole milliseconds from 0 to 2,147,483,647. A turn includes one reply and its tool batch, not the entire `prompt()`. Timed sessions offer `time_remaining` by default, subject to tool selection. Hiding it doesn't disable [the limit](settings.md#turn-time-limits).
+
+On expiry, subscribers receive one `turn_timeout` with `timeoutMs` and zero-based `turnIndex`. Pi signals cancellation and records tool results before `agent_settled` with `aborted: true`. Manual cancellation doesn't emit `turn_timeout`. The last message may be a tool result, so use the event rather than the assistant stop reason to detect timeouts.
+
 ## Subscribing to events
 
 Subscribe before prompting when the host needs streamed output:
