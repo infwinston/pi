@@ -150,9 +150,7 @@ import {
 } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
-import { createTimeRemainingToolDefinition, TIME_REMAINING, type TurnDeadline } from "./tools/time-remaining.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
-import { restoreTurnTimeout, TURN_TIMEOUT_ENTRY, validateTurnTimeoutMs } from "./turn-timeout.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
 	findLatestResponse,
@@ -218,7 +216,6 @@ export type AgentSessionEvent =
 			willRetry: boolean;
 	  }
 	| { type: "agent_settled"; aborted: boolean }
-	| { type: "turn_timeout"; turnIndex: number; timeoutMs: number }
 	| {
 			type: "queue_update";
 			steering: readonly string[];
@@ -483,9 +480,6 @@ export class AgentSession {
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
 	private _turnIndex = 0;
-	private _turnTimeoutOverride: number | undefined;
-	private _timedTurn: (TurnDeadline & { timer: ReturnType<typeof setTimeout> }) | undefined;
-	private _turnTimedOut = false;
 	private readonly _entryIdsByMessage = new WeakMap<object, string>();
 	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
 	private _lastAssistantMessage: AssistantMessage | undefined;
@@ -552,7 +546,6 @@ export class AgentSession {
 		this.agent = config.agent;
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
-		this._turnTimeoutOverride = restoreTurnTimeout(this.sessionManager);
 		this._scopedModels = config.scopedModels ?? [];
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
@@ -782,8 +775,6 @@ export class AgentSession {
 		{ toolCall, args }: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
-		this._checkTurnDeadline();
-		if (this._turnTimedOut) return { block: true, reason: "Turn timed out" };
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -934,8 +925,6 @@ export class AgentSession {
 				return { previous, context: previous?.context ?? canonicalContext, projection };
 			};
 			let { previous, context, projection } = await prepare();
-			this._checkTurnDeadline();
-			if (this._turnTimedOut) signal?.throwIfAborted();
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
 			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
@@ -1013,12 +1002,9 @@ export class AgentSession {
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
-			this._checkTurnDeadline();
-			this._clearTurnTimer();
 			this._boundaryDispatchedMessages.add(turn.message);
 			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 			const previousDecision = await previousFinishTurn?.(turn, signal);
-			if (this._turnTimedOut) return { action: "end" };
 			if (previousDecision?.action === "end") return previousDecision;
 			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
 			return undefined;
@@ -1234,8 +1220,6 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
-		if (event.type === "turn_start") this._startTurnTimer();
-		if (event.type === "turn_end" || event.type === "agent_end") this._clearTurnTimer();
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -1312,7 +1296,7 @@ export class AgentSession {
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (!this._turnTimedOut && assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
+				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
@@ -1329,7 +1313,6 @@ export class AgentSession {
 		// extension and listener dispatch above also picks up messages that turn_end
 		// handlers queued.
 		if (event.type === "turn_end") {
-			this._syncTimeRemainingTool();
 			this._flushPendingCustomMessages();
 		}
 	};
@@ -1547,8 +1530,6 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
-		this._clearTurnTimer();
-		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1846,61 +1827,6 @@ export class AgentSession {
 		return this.sessionManager.getSessionId();
 	}
 
-	/** Effective limit for the next turn. Zero disables timing. */
-	getTurnTimeout(): { timeoutMs: number; source: "session" | "project" | "user" | "default" | "override" } {
-		if (this._turnTimeoutOverride !== undefined) return { timeoutMs: this._turnTimeoutOverride, source: "session" };
-		return {
-			timeoutMs: this.settingsManager.getTurnTimeoutMs(),
-			source: this.settingsManager.getTurnTimeoutSource(),
-		};
-	}
-
-	/** Save a session override. Pass zero for off, or undefined to follow settings again. */
-	setTurnTimeout(timeoutMs: number | undefined): void {
-		if (timeoutMs !== undefined) validateTurnTimeoutMs(timeoutMs);
-		const id = this.sessionManager.appendCustomEntry(TURN_TIMEOUT_ENTRY, {
-			sessionId: this.sessionId,
-			timeoutMs: timeoutMs ?? null,
-		});
-		this._turnTimeoutOverride = timeoutMs;
-		if (!this.agent.state.isStreaming) this._syncTimeRemainingTool();
-		const entry = this.sessionManager.getEntry(id);
-		if (entry) this._emit({ type: "entry_appended", entry });
-	}
-
-	private _startTurnTimer(): void {
-		const timeoutMs = this._turnTimeoutOverride ?? this.settingsManager.getTurnTimeoutMs();
-		if (!timeoutMs || this._agentRunAbortRequested || this.agent.signal?.aborted) return;
-		const turn = {
-			turnIndex: this._turnIndex,
-			timeoutMs,
-			deadline: performance.now() + timeoutMs,
-			timer: setTimeout(() => {
-				if (this._timedTurn === turn) this._expireTurn(turn);
-			}, timeoutMs),
-		};
-		this._timedTurn = turn;
-	}
-
-	private _clearTurnTimer(): void {
-		if (!this._timedTurn) return;
-		clearTimeout(this._timedTurn.timer);
-		this._timedTurn = undefined;
-	}
-
-	private _expireTurn(turn: TurnDeadline): void {
-		this._clearTurnTimer();
-		if (this.agent.signal?.aborted) return;
-		this._turnTimedOut = true;
-		void this.abort();
-		this._emit({ type: "turn_timeout", turnIndex: turn.turnIndex, timeoutMs: turn.timeoutMs });
-	}
-
-	// Synchronous work can cross the deadline before the timer callback gets an event-loop tick.
-	private _checkTurnDeadline(): void {
-		if (this._timedTurn && performance.now() >= this._timedTurn.deadline) this._expireTurn(this._timedTurn);
-	}
-
 	/** Current session display name, if set */
 	get sessionName(): string | undefined {
 		return this.sessionManager.getSessionName();
@@ -2085,12 +2011,6 @@ export class AgentSession {
 			[...getCurrentTools(systemMessages).map((tool) => tool.name), ...newTools],
 			modifiers,
 		);
-		// A saved loadout may predate a timeout change. The current session and tool policy decide.
-		const clockIndex = names.indexOf(TIME_REMAINING);
-		if (clockIndex >= 0 && !this._toolRegistry.has(TIME_REMAINING)) names.splice(clockIndex, 1);
-		if (clockIndex < 0 && !this._baseToolsOverride && this._baseToolDefinitions.has(TIME_REMAINING)) {
-			names.push(TIME_REMAINING);
-		}
 		// Recorded tools that are not registered yet, such as MCP tools of servers still connecting, are
 		// activated when they register. Excluded tools never register, so they are not kept pending.
 		this._pendingToolNames = new Set(names.filter((name) => this._isAllowedTool(name)));
@@ -2117,10 +2037,8 @@ export class AgentSession {
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
-		this._turnTimedOut = false;
 		let messages: AgentMessage[];
 		try {
-			this._syncTimeRemainingTool();
 			messages = await this._prepareRun(trigger);
 		} catch (error) {
 			this._isAgentRunActive = false;
@@ -2154,7 +2072,6 @@ export class AgentSession {
 				await this.agent.continue();
 			}
 		} finally {
-			this._clearTurnTimer();
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
@@ -2802,7 +2719,6 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
-		this._clearTurnTimer();
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
@@ -3967,37 +3883,6 @@ export class AgentSession {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
 	}
 
-	private _wantsTimeRemainingTool(): boolean {
-		const timeoutMs = this._turnTimeoutOverride ?? this.settingsManager.getTurnTimeoutMs();
-		if (!timeoutMs || this._baseToolsOverride) return false;
-		if (!this._isAllowedTool(TIME_REMAINING)) return false;
-		if (this._allowedTools) return true;
-		if (!this._usesDefaultTools) return this._initialActiveToolNames?.includes(TIME_REMAINING) ?? true;
-		const defaults = [...DEFAULT_TOOL_NAMES, TIME_REMAINING];
-		return applyToolModifiers(
-			this.settingsManager.getDefaultTools(defaults) ?? defaults,
-			this._defaultToolModifiers,
-		).includes(TIME_REMAINING);
-	}
-
-	/** Only change the registry between turns: the active batch keeps its original tool and clock. */
-	private _syncTimeRemainingTool(): void {
-		const enabled = this._wantsTimeRemainingTool();
-		if (this._baseToolsOverride || enabled === this._baseToolDefinitions.has(TIME_REMAINING)) return;
-		const activeToolNames = this.getActiveToolNames();
-		if (enabled) this._addTimeRemainingTool(activeToolNames);
-		else this._baseToolDefinitions.delete(TIME_REMAINING);
-		this._refreshToolRegistry({ activeToolNames });
-	}
-
-	private _addTimeRemainingTool(activeToolNames: string[]): void {
-		this._baseToolDefinitions.set(
-			TIME_REMAINING,
-			createTimeRemainingToolDefinition(() => this._timedTurn),
-		);
-		activeToolNames.push(TIME_REMAINING);
-	}
-
 	private _buildRuntime(options: {
 		activeToolNames?: string[];
 		flagValues?: Map<string, boolean | string>;
@@ -4045,8 +3930,7 @@ export class AgentSession {
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
 			: ["read", "bash", "edit", "write"];
-		const baseActiveToolNames = [...(options.activeToolNames ?? defaultActiveToolNames)];
-		if (this._wantsTimeRemainingTool()) this._addTimeRemainingTool(baseActiveToolNames);
+		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,
 			includeAllExtensionTools: options.includeAllExtensionTools,

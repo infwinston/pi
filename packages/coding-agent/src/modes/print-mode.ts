@@ -9,7 +9,6 @@
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
-import { formatTurnTimeout } from "../core/turn-timeout.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
 import { toJsonEvent } from "./json-event.ts";
@@ -84,10 +83,6 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			if (event.type === "turn_timeout") {
-				if (mode === "text") console.error(`Turn timed out after ${formatTurnTimeout(event.timeoutMs)}.`);
-				exitCode = 1;
-			}
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 			}
@@ -141,12 +136,10 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		if (initialMessage) {
 			await session.prompt(initialMessage, { images: initialImages });
-			if (exitCode) return exitCode;
 		}
 
 		for (const message of messages) {
 			await session.prompt(message);
-			if (exitCode) return exitCode;
 		}
 
 		if (mode === "text") {

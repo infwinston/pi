@@ -107,13 +107,6 @@
       ],
       "default": "one-at-a-time"
     },
-    "turnTimeoutMs": {
-      "type": "integer",
-      "description": "Time limit for one model reply and its tool calls, in milliseconds. 0 disables it.",
-      "minimum": 0,
-      "maximum": 2147483647,
-      "default": 0
-    },
     "theme": {
       "type": "string"
     },

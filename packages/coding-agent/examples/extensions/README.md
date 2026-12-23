@@ -18,6 +18,7 @@ cp permission-gate.ts ~/.pi/agent/extensions/
 
 | Extension | Description |
 |-----------|-------------|
+| [`turn-timeout.ts`](#turn-timeout) | Limit each reply and its tool calls, with saved session overrides and a `time_remaining` tool |
 | `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
 | `project-trust.ts` | Demonstrates the `project_trust` event for user/global and CLI extensions |
 | `protected-paths.ts` | Blocks writes to protected paths (.env, .git/, node_modules/) |
@@ -138,6 +139,31 @@ For isolation setup and limitations, see [Run Pi in an isolated environment](../
 |-----------|-------------|
 | `with-deps/` | Extension with its own package.json and dependencies (demonstrates jiti module resolution) |
 | `file-trigger.ts` | Watches a trigger file and injects contents into conversation |
+
+## Turn timeout
+
+[`turn-timeout.ts`](turn-timeout.ts) is a standalone extension. From the repository root, try it with:
+
+```bash
+pi -e ./packages/coding-agent/examples/extensions/turn-timeout.ts
+```
+
+For automatic loading, copy that single file into `~/.pi/agent/extensions/` or a trusted project's `.pi/extensions/` and restart Pi or run `/reload`. No Pi patch or additional dependencies are required. When embedding Pi, load the extension and call `await session.bindExtensions({})` before prompting. You can run the same commands through `session.prompt("/turn-timeout 90s")`.
+
+| Command | Effect |
+|---|---|
+| `/turn-timeout` | Show the next turn's limit and source: session, settings or default. |
+| `/turn-timeout 90s` | Save a session limit in whole seconds or milliseconds (for example, `1500ms`). |
+| `/turn-timeout off` | Save no limit for this session. |
+| `/turn-timeout reset` | Follow the current settings again. |
+
+The default is off. For a minute per turn, add `"turnTimeoutMs": 60000` to user or trusted project `settings.json`. Use whole milliseconds from 0 (off) to 2,147,483,647. This is an extension setting, not part of Pi's built-in settings schema. The extension sees Pi's merged settings, not the source file. A trusted project value overrides the user value. Invalid settings produce a warning and no default limit; invalid commands leave the saved override unchanged.
+
+Changes apply next turn. A session override takes precedence across branches and resumes, even if the settings changed. Pi saves it as session metadata once the session has a conversation. New sessions, forks and clones do not inherit it. Load the extension again when resuming.
+
+Each turn shares one clock across the model reply and all its tools. The extension tells the model the limit and what happens at zero in a request-time system prompt section, even with tools disabled. The read-only `time_remaining` tool reports a snapshot in seconds. For example, a check 25 seconds into a 90-second turn returns 65 seconds left; the next reply already has its own 90 seconds. To hide the tool without disabling timing, use `--exclude-tools time_remaining`. Explicit tool allowlists and `--no-tools` still apply. It's an extension tool, not a built-in.
+
+Cancellation is cooperative. At zero the extension calls `ctx.abort()` and reports the timeout in the UI or on stderr. Pi keeps completed edits, records tool results and skips automatic retries. A tool that ignores cancellation can finish late. After a tool batch, stock Pi may still call the provider with an already-aborted signal; an extension cannot veto that continuation. Native session events and exit codes follow Pi's normal abort behavior, not a distinct timeout status. Provider and shell timeouts are unchanged.
 
 ## Writing Extensions
 

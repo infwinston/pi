@@ -33,17 +33,10 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 |---|---|---|---|
 | `steeringMode` | `"all" \| "one-at-a-time"` | `"one-at-a-time"` | How queued steering messages are delivered. |
 | `followUpMode` | `"all" \| "one-at-a-time"` | `"one-at-a-time"` | How queued follow-up messages are delivered. |
-| `turnTimeoutMs` | integer | `0` | Milliseconds per model reply and its tool calls, from 0 to 2,147,483,647. Zero means no limit. |
 | `externalEditor` | string | `$VISUAL`, `$EDITOR`, then platform default | Command opened by the external-editor keybinding. |
 | `doubleEscapeAction` | `"tree" \| "fork" \| "none"` | `"tree"` | Action for double Escape with an empty editor. |
 | `treeFilterMode` | `"default" \| "no-tools" \| "user-only" \| "labeled-only" \| "all"` | `"default"` | Initial filter used by `/tree`. |
 | `defaultProjectTrust` | `"ask" \| "always" \| "never"` | `"ask"` | Fallback project-trust behavior. **Can only be set in agent-directory settings.** |
-
-### Turn time limits
-
-Set `"turnTimeoutMs": 60000` for a minute per turn. A [session override](slash-commands.md#models-and-settings) takes precedence over trusted project settings, then user settings. Without a limit Pi runs as usual.
-
-One turn includes the model response and all its tool calls. If the tools finish after 25 seconds, the next response gets a fresh minute. Idle time and time between turns don't count. At the limit Pi cancels the run without retrying. Completed edits stay in place. Pi waits for tool results, so a tool that ignores cancellation can finish late. Provider and shell timeouts are independent.
 
 ## Tools
 
@@ -53,9 +46,7 @@ One turn includes the model response and all its tool calls. If the tools finish
 | `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get a note on calling them from scripts appended to their description, and the `codemode` prompt section lists only tools that are not declared. `only`: the section also lists the active built-in and extension tools with their declarations, and they are hidden from the model, so it reaches them through `codemode`. |
 | `codemode.inlineBudget` | number | `0` | Estimated tokens (characters / 4) the `codemode` prompt section may spend on tool declarations. Tools that do not fit are named, or only their namespace is listed, and scripts look up their APIs with `api()`. |
 
-Timed sessions also enable the read-only `time_remaining` tool by default. It reports a snapshot in seconds for the turn that called it, not a deadline for the next reply. Tool selections and exclusions still apply: for example, `["-time_remaining"]` hides the clock without disabling the limit.
-
-Other built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, and `ls`. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
+Available built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, and `ls`. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
 
 A list of only `+name` and `-name` entries changes the inherited selection instead of replacing it. For example, this enables `codemode` next to the default tools:
 
