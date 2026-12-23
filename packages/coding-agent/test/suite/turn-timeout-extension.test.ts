@@ -81,13 +81,14 @@ describe("turn-timeout extension", () => {
 		]);
 		await h.session.prompt("go");
 		expect(prompt).toContain("Each turn has a 90s limit shared by your reply and all its tool calls.");
-		expect(prompt).toContain("Pi requests cancellation at zero.");
+		expect(prompt).toContain("If you exceed this time limit, Pi will terminate your turn.");
+		expect(prompt).toContain("Pi asks running tools to stop, but they may finish late.");
 		expect(prompt).toContain("Plan your work within this limit.");
 		expect(prompt).toContain("Before starting an operation, check whether it is likely to finish in time.");
 		expect(prompt).toContain("split it into smaller steps across turns or defer it");
-		expect(prompt).toContain("Call time_remaining when a timing check would help you plan the next step.");
-		expect(prompt).toContain("Do not poll it.");
-		expect(prompt).toContain("a snapshot of the turn that called it, not the next turn's budget");
+		expect(prompt).toContain("Use time_remaining to check how much time is left when the tool runs.");
+		expect(prompt).toContain("The result describes the previous turn by the time you receive it.");
+		expect(prompt).toContain("Your current turn has a fresh time limit.");
 		expect(h.session.messages.filter((m) => m.role === "toolResult").map(getMessageText)).toEqual([
 			"65 of 90 seconds left when checked in turn 1.",
 			"35 of 90 seconds left when checked in turn 1.",
@@ -118,6 +119,8 @@ describe("turn-timeout extension", () => {
 		]);
 		await h.session.prompt("go");
 		expect(prompt).toContain("50ms limit");
+		expect(prompt).toContain("If you exceed this time limit, Pi will terminate your turn.");
+		expect(prompt).toContain("Pi asks running tools to stop, but they may finish late.");
 		expect(prompt).toContain("split it into smaller steps across turns or defer it");
 		expect(prompt).not.toContain("time_remaining");
 		expect(h.notices).toEqual(["Turn timed out after 50ms."]);
@@ -210,8 +213,9 @@ describe("turn-timeout extension", () => {
 		expect(tools[1]).not.toContain("time_remaining");
 		expect(prompts[0]).toContain("100ms limit");
 		expect(prompts[1]).not.toContain("turn_timeout");
-		expect(prompts[0]).toContain("Call time_remaining");
-		expect(prompts[1]).not.toContain("Call time_remaining");
+		expect(prompts[0]).toContain("Use time_remaining");
+		expect(prompts[1]).not.toContain("Use time_remaining");
+		expect(prompts[1]).not.toContain("Pi will terminate your turn");
 		expect(h.eventsOfType("turn_end")[0].toolResults[0].details).toMatchObject({
 			remainingSeconds: 0.05,
 			limitSeconds: 0.1,

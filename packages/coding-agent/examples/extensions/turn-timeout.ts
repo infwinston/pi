@@ -53,7 +53,7 @@ export default function turnTimeout(pi: ExtensionAPI) {
 				description: "Check seconds left in this turn. The next reply gets a fresh limit.",
 				promptSnippet: "Check the current turn's remaining time",
 				promptGuidelines: [
-					"Call time_remaining when a timing check would help you plan the next step. Do not poll it. The result is a snapshot of the turn that called it, not the next turn's budget.",
+					"Use time_remaining to check how much time is left when the tool runs. The result describes the previous turn by the time you receive it. Your current turn has a fresh time limit.",
 				],
 				parameters: Type.Object({}, { additionalProperties: false }),
 				async execute() {
@@ -143,7 +143,7 @@ export default function turnTimeout(pi: ExtensionAPI) {
 		const head = messages[0];
 		if (!turn || head?.role !== "system") return;
 		const guidance = [
-			`Each turn has a ${format(turn.limitMs)} limit shared by your reply and all its tool calls. Pi requests cancellation at zero. Each new reply gets a fresh limit.`,
+			`Each turn has a ${format(turn.limitMs)} limit shared by your reply and all its tool calls. If you exceed this time limit, Pi will terminate your turn. Pi asks running tools to stop, but they may finish late. Each new reply gets a fresh limit.`,
 			"Plan your work within this limit. Before starting an operation, check whether it is likely to finish in time. If not, split it into smaller steps across turns or defer it.",
 		].join("\n");
 		head.sections = { ...head.sections, turn_timeout: `<turn_timeout>\n${guidance}\n</turn_timeout>` };
